@@ -13,9 +13,10 @@ from pipeline.config import Config
 
 
 def _build_match_block(session: Session, where: str = "") -> dict:
-    clause = f"WHERE {where}" if where else ""
+    # rank=1 只看最佳候选，避免多候选重复计数
+    base = "rank = 1" if not where else f"rank = 1 AND {where}"
     rows = session.execute(
-        text(f"SELECT match_status, COUNT(*) FROM anime_matches {clause} GROUP BY match_status")
+        text(f"SELECT match_status, COUNT(*) FROM anime_matches WHERE {base} GROUP BY match_status")
     ).fetchall()
     m = {row[0]: row[1] for row in rows}
     matched = m.get("matched", 0)

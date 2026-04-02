@@ -32,10 +32,10 @@ def _seed(session):
         ))
     # anime_matches: 2 runs
     session.execute(text(
-        "INSERT INTO anime_matches (mal_id, wd_id, match_status, match_method, confidence, matched_at, run_id) VALUES "
-        "(1, 'Q1', 'matched', 'exact_mal_id', 1.0, :now, 'match-old'), "
-        "(2, 'Q2', 'matched', 'exact_mal_id', 1.0, :now, 'match-new'), "
-        "(3, 'Q3', 'matched_fuzzy', 'fuzzy_title', 0.9, :now, 'match-new')"
+        "INSERT INTO anime_matches (mal_id, wd_id, match_status, match_method, confidence, rank, matched_at, run_id) VALUES "
+        "(1, 'Q1', 'matched', 'exact_mal_id', 1.0, 1, :now, 'match-old'), "
+        "(2, 'Q2', 'matched', 'exact_mal_id', 1.0, 1, :now, 'match-new'), "
+        "(3, 'Q3', 'matched_fuzzy', 'fuzzy_title', 0.9, 1, :now, 'match-new')"
     ), {"now": now})
     session.execute(text(
         "INSERT INTO rejected_anime (mal_id, reject_reason, raw_data, validate_run_id, rejected_at) "

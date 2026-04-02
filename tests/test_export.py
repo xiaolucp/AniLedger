@@ -30,10 +30,10 @@ def _seed_data(session):
     session.commit()
     # anime_matches
     session.execute(text(
-        "INSERT INTO anime_matches (mal_id, wd_id, match_status, match_method, confidence, matched_at, run_id) VALUES "
-        "(1, 'Q1', 'matched', 'exact_mal_id', 1.0, :now, 'run1'), "
-        "(2, 'Q2', 'matched_fuzzy', 'fuzzy_title', 0.9, :now, 'run1'), "
-        "(3, NULL, 'unmatched', 'none', 0.0, :now, 'run1')"
+        "INSERT INTO anime_matches (mal_id, wd_id, match_status, match_method, confidence, rank, matched_at, run_id) VALUES "
+        "(1, 'Q1', 'matched', 'exact_mal_id', 1.0, 1, :now, 'run1'), "
+        "(2, 'Q2', 'matched_fuzzy', 'fuzzy_title', 0.9, 1, :now, 'run1'), "
+        "(3, '', 'unmatched', 'none', 0.0, 1, :now, 'run1')"
     ), {"now": now})
     # wikidata_cache
     session.execute(text(

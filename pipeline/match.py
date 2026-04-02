@@ -1,4 +1,5 @@
 # Stage 3: Wikidata 精确(SPARQL 批量) + 模糊匹配，含去重
+# 一条 anime 可对应多个 Wikidata 候选，按 confidence 排 rank
 import time
 import uuid
 import datetime
@@ -26,6 +27,7 @@ class MatchResult:
     confidence: float
     method: str       # "exact_mal_id" | "fuzzy_title" | "none"
     status: str       # "matched" | "matched_fuzzy" | "review" | "unmatched"
+    rank: int = 1
 
 
 def _cache_entity(session: Session, wd_id: str, label_en: str = "",
@@ -54,13 +56,9 @@ def _fuzzy_match_one(
     session: Session,
     record: RawAnime,
     config: Config,
-    used_wd_ids: set[str],
-) -> MatchResult:
+) -> list[MatchResult]:
     """
-    对单条 anime 做模糊匹配：
-    1. 搜 Wikidata 找候选实体
-    2. 对每个候选查 claims，跳过已被精确匹配占用的 wd_id（去重）
-    3. 用 rapidfuzz 做标题模糊匹配
+    对单条 anime 做模糊匹配，返回所有候选（按 confidence 降序）。
     """
     title = record.title
     title_ja = record.title_japanese or ""
@@ -69,21 +67,15 @@ def _fuzzy_match_one(
         candidates = search_entities(title, lang="en", limit=5)
     except Exception as e:
         logger.warning("Search failed for mal_id={}: {}", record.mal_id, e)
-        return MatchResult(wd_id=None, confidence=0.0, method="none", status="unmatched")
+        return []
 
     if not candidates:
-        return MatchResult(wd_id=None, confidence=0.0, method="none", status="unmatched")
+        return []
 
-    best_fuzzy_score = 0.0
-    best_fuzzy_entity = None
+    results: list[tuple[str, float]] = []  # (qid, score)
 
     for candidate in candidates:
         qid = candidate["id"]
-
-        # 去重：跳过已被其他记录占用的 wd_id
-        if qid in used_wd_ids:
-            logger.debug("Skipping {} (already used by another record)", qid)
-            continue
 
         try:
             entity = get_entity_claims(qid)
@@ -99,7 +91,7 @@ def _fuzzy_match_one(
         _cache_entity(session, qid, entity.get("label_en", ""),
                       entity.get("label_ja", ""), wd_mal_id, start_year)
 
-        # 如果这个实体有 P4086 指向别的 mal_id，说明不是我们要的
+        # 如果这个实体有 P4086 指向别的 mal_id，跳过
         if wd_mal_id and str(wd_mal_id) != str(record.mal_id):
             continue
 
@@ -116,50 +108,47 @@ def _fuzzy_match_one(
         score_ja = fuzz.token_sort_ratio(title_ja, label_ja) if (title_ja and label_ja) else 0
         best_score = max(score_en, score_ja)
 
-        if best_score > best_fuzzy_score:
-            best_fuzzy_score = best_score
-            best_fuzzy_entity = qid
+        if best_score >= config.FUZZY_LOW_THRESHOLD:
+            results.append((qid, best_score))
 
         # 避免 API 限流
         time.sleep(2)
 
-    # 根据分数判定
+    # 按 confidence 降序排序，分配 rank 和 status
+    results.sort(key=lambda x: x[1], reverse=True)
     high = config.FUZZY_HIGH_THRESHOLD
-    low = config.FUZZY_LOW_THRESHOLD
 
-    if best_fuzzy_score >= high and best_fuzzy_entity:
-        return MatchResult(
-            wd_id=best_fuzzy_entity,
-            confidence=round(best_fuzzy_score / 100, 2),
-            method="fuzzy_title",
-            status="matched_fuzzy",
-        )
-    elif best_fuzzy_score >= low and best_fuzzy_entity:
-        return MatchResult(
-            wd_id=best_fuzzy_entity,
-            confidence=round(best_fuzzy_score / 100, 2),
-            method="fuzzy_title",
-            status="review",
-        )
-    else:
-        return MatchResult(wd_id=None, confidence=0.0, method="none", status="unmatched")
+    match_results = []
+    for rank, (qid, score) in enumerate(results, 1):
+        confidence = round(score / 100, 2)
+        if score >= high:
+            status = "matched_fuzzy"
+        else:
+            status = "review"
+        match_results.append(MatchResult(
+            wd_id=qid, confidence=confidence,
+            method="fuzzy_title", status=status, rank=rank,
+        ))
+
+    return match_results
 
 
 def _save_match_result(session: Session, mal_id: int, result: MatchResult, run_id: str):
-    """将匹配结果写入 anime_matches 表"""
+    """将匹配结果写入 anime_matches 表（支持多候选）"""
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     session.execute(
         text(
             "INSERT OR REPLACE INTO anime_matches "
-            "(mal_id, wd_id, match_status, match_method, confidence, matched_at, run_id) "
-            "VALUES (:mal_id, :wd_id, :match_status, :match_method, :confidence, :matched_at, :run_id)"
+            "(mal_id, wd_id, match_status, match_method, confidence, rank, matched_at, run_id) "
+            "VALUES (:mal_id, :wd_id, :match_status, :match_method, :confidence, :rank, :matched_at, :run_id)"
         ),
         {
             "mal_id": mal_id,
-            "wd_id": result.wd_id,
+            "wd_id": result.wd_id or "",
             "match_status": result.status,
             "match_method": result.method,
             "confidence": result.confidence,
+            "rank": result.rank,
             "matched_at": now,
             "run_id": run_id,
         },
@@ -171,9 +160,9 @@ def match(session: Session, config: Config, batch_size: int | None = None) -> di
     对 status='validated' 的 raw_anime 做 Wikidata 匹配。
 
     流程：
-    1. 批量 SPARQL 查 P4086 精确匹配（高效，一次请求匹配数百条）
-    2. 剩余未匹配的走搜索 + 模糊匹配
-    3. 去重：一个 wd_id 只能匹配给一条记录，精确优先
+    1. 批量 SPARQL 查 P4086 精确匹配（rank=1, confidence=1.0）
+    2. 剩余未匹配的走搜索 + 模糊匹配，存所有候选（按 confidence 排 rank）
+    3. raw_anime.status 按最佳候选（rank=1）的结果更新
 
     返回统计 {matched, matched_fuzzy, review, unmatched}
     """
@@ -196,10 +185,8 @@ def match(session: Session, config: Config, batch_size: int | None = None) -> di
     logger.info("Match: {} validated records to process", len(validated))
 
     # ── 阶段 1: 分批 SPARQL 精确匹配，每批立即写入 DB ──
-    # 建立 mal_id → record 索引
     record_map = {r.mal_id: r for r in validated}
     mal_ids = list(record_map.keys())
-    used_wd_ids: set[str] = set()
     sparql_batch = 200
 
     for i in range(0, len(mal_ids), sparql_batch):
@@ -217,15 +204,10 @@ def match(session: Session, config: Config, batch_size: int | None = None) -> di
             hit = exact_map[mid]
             wd_id = hit["wd_id"]
 
-            if wd_id in used_wd_ids:
-                logger.warning("Dedup: wd_id={} already used, skipping mal_id={}", wd_id, mid)
-                continue
-
-            used_wd_ids.add(wd_id)
             record = record_map[mid]
             record.status = "matched"
             exact_result = MatchResult(wd_id=wd_id, confidence=1.0,
-                                       method="exact_mal_id", status="matched")
+                                       method="exact_mal_id", status="matched", rank=1)
             _save_match_result(session, mid, exact_result, run_id)
             _cache_entity(session, wd_id, hit.get("label_en", ""),
                           hit.get("label_ja", ""), str(mid))
@@ -247,36 +229,37 @@ def match(session: Session, config: Config, batch_size: int | None = None) -> di
     logger.info("Phase 2 (fuzzy): {} records remaining", len(remaining))
 
     for i, record in enumerate(remaining):
-        result = _fuzzy_match_one(session, record, config, used_wd_ids)
+        results = _fuzzy_match_one(session, record, config)
 
-        # 去重：模糊匹配到的 wd_id 也要占位
-        if result.wd_id:
-            if result.wd_id in used_wd_ids:
-                logger.warning(
-                    "Dedup: wd_id={} already used, marking mal_id={} as unmatched",
-                    result.wd_id, record.mal_id,
-                )
-                result = MatchResult(wd_id=None, confidence=0.0,
-                                     method="none", status="unmatched")
-                record.status = "unmatched"
-                _save_match_result(session, record.mal_id, result, run_id)
-                session.commit()
-                stats["unmatched"] += 1
-                continue
-            used_wd_ids.add(result.wd_id)
+        if results:
+            # 存所有候选
+            for r in results:
+                _save_match_result(session, record.mal_id, r, run_id)
 
-        record.status = result.status
-        _save_match_result(session, record.mal_id, result, run_id)
+            # raw_anime.status 按最佳候选（rank=1）更新
+            best = results[0]
+            record.status = best.status
+            stats[best.status] += 1
+
+            logger.info(
+                "Fuzzy [{}/{}] mal_id={} | {} candidates | best: {} conf={} wd_id={}",
+                i + 1, len(remaining), record.mal_id,
+                len(results), best.status, best.confidence, best.wd_id,
+            )
+        else:
+            # 无候选
+            unmatched = MatchResult(wd_id="", confidence=0.0,
+                                    method="none", status="unmatched", rank=1)
+            _save_match_result(session, record.mal_id, unmatched, run_id)
+            record.status = "unmatched"
+            stats["unmatched"] += 1
+
+            logger.info(
+                "Fuzzy [{}/{}] mal_id={} | unmatched",
+                i + 1, len(remaining), record.mal_id,
+            )
+
         session.commit()
-
-        stats[result.status] += 1
-        logger.info(
-            "Fuzzy [{}/{}] mal_id={} | {} | confidence={} | wd_id={}",
-            i + 1, len(remaining), record.mal_id,
-            result.status, result.confidence, result.wd_id,
-        )
-
-        # 搜索间隔
         time.sleep(2)
 
     logger.info("Match complete: {}", stats)

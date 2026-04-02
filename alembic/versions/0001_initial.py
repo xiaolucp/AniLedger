@@ -58,10 +58,11 @@ def upgrade() -> None:
     op.create_table(
         "anime_matches",
         sa.Column("mal_id", sa.Integer, primary_key=True),
-        sa.Column("wd_id", sa.Text),
+        sa.Column("wd_id", sa.Text, primary_key=True),
         sa.Column("match_status", sa.Text, nullable=False),
         sa.Column("match_method", sa.Text),
         sa.Column("confidence", sa.Float, server_default="0.0"),
+        sa.Column("rank", sa.Integer, server_default="1"),
         sa.Column("matched_at", sa.Text, nullable=False),
         sa.Column("run_id", sa.Text, nullable=False),
     )

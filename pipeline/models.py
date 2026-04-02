@@ -52,9 +52,10 @@ class AnimeMatch(Base):
     __tablename__ = "anime_matches"
 
     mal_id = Column(Integer, primary_key=True)
-    wd_id = Column(Text)
+    wd_id = Column(Text, primary_key=True)
     match_status = Column(Text, nullable=False)
     match_method = Column(Text)
     confidence = Column(Float, default=0.0)
+    rank = Column(Integer, default=1)   # 候选排名，1=最佳
     matched_at = Column(Text, nullable=False)
     run_id = Column(Text, nullable=False)

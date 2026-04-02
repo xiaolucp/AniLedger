@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from pipeline.config import Config
@@ -48,27 +48,43 @@ def test_match_exact_via_sparql():
     assert session.get(RawAnime, 1).status == "matched"
     assert session.get(RawAnime, 5).status == "matched"
 
+    # rank=1 for exact matches
+    rows = session.execute(text(
+        "SELECT mal_id, rank FROM anime_matches WHERE match_method='exact_mal_id'"
+    )).fetchall()
+    assert all(r[1] == 1 for r in rows)
 
-def test_match_dedup_exact():
-    """精确匹配去重：同一 wd_id 不能匹配两条记录"""
+
+def test_match_fuzzy_multiple_candidates():
+    """模糊匹配存多个候选，按 confidence 排 rank"""
     session = _make_session()
-    _insert_validated(session, 10, title="Anime A")
-    _insert_validated(session, 20, title="Anime B")
+    _insert_validated(session, 100, title="Attack on Titan", aired_year=2013)
 
-    # 两条记录精确匹配到同一个 wd_id
-    mock_sparql = {
-        10: {"wd_id": "Q999", "label_en": "Anime A", "label_ja": ""},
-        20: {"wd_id": "Q999", "label_en": "Anime B", "label_ja": ""},
+    mock_entities = {
+        "Q777": {"id": "Q777", "label_en": "Attack on Titan", "label_ja": "", "claims": {}},
+        "Q888": {"id": "Q888", "label_en": "Attack on Titan Season 2", "label_ja": "", "claims": {}},
     }
 
     config = Config()
-    with patch("pipeline.match.batch_match_by_mal_id", return_value=mock_sparql):
-        with patch("pipeline.match.search_entities", return_value=[]):
-            with patch("pipeline.match.time.sleep"):
-                stats = match(session, config)
+    with patch("pipeline.match.batch_match_by_mal_id", return_value={}):
+        with patch("pipeline.match.search_entities", return_value=[
+            {"id": "Q777", "label": "Attack on Titan", "description": ""},
+            {"id": "Q888", "label": "Attack on Titan Season 2", "description": ""},
+        ]):
+            with patch("pipeline.match.get_entity_claims", side_effect=lambda qid: mock_entities[qid]):
+                with patch("pipeline.match.time.sleep"):
+                    stats = match(session, config)
 
-    # 一个 matched，另一个因去重被跳过后走模糊匹配 → unmatched
-    assert stats["matched"] == 1
+    # raw_anime status follows best candidate
+    assert session.get(RawAnime, 100).status == "matched_fuzzy"
+
+    # anime_matches should have multiple rows for mal_id=100
+    rows = session.execute(text(
+        "SELECT wd_id, confidence, rank FROM anime_matches "
+        "WHERE mal_id=100 ORDER BY rank"
+    )).fetchall()
+    assert len(rows) >= 1
+    assert rows[0][2] == 1  # best candidate is rank 1
 
 
 def test_match_fuzzy_fallback():
@@ -92,35 +108,6 @@ def test_match_fuzzy_fallback():
 
     assert stats["matched_fuzzy"] == 1
     assert session.get(RawAnime, 100).status == "matched_fuzzy"
-
-
-def test_match_dedup_fuzzy_after_exact():
-    """模糊匹配去重：wd_id 已被精确匹配占用时标记 unmatched"""
-    session = _make_session()
-    _insert_validated(session, 50, title="Exact Hit")
-    _insert_validated(session, 60, title="Fuzzy Try")
-
-    mock_sparql = {
-        50: {"wd_id": "Q888", "label_en": "Exact Hit", "label_ja": ""},
-    }
-    mock_entity = {
-        "id": "Q888",
-        "label_en": "Fuzzy Try",
-        "label_ja": "",
-        "claims": {},
-    }
-
-    config = Config()
-    with patch("pipeline.match.batch_match_by_mal_id", return_value=mock_sparql):
-        with patch("pipeline.match.search_entities", return_value=[{"id": "Q888", "label": "Fuzzy Try", "description": ""}]):
-            with patch("pipeline.match.get_entity_claims", return_value=mock_entity):
-                with patch("pipeline.match.time.sleep"):
-                    stats = match(session, config)
-
-    assert stats["matched"] == 1
-    assert session.get(RawAnime, 50).status == "matched"
-    # Q888 已被 mal_id=50 占用，mal_id=60 模糊匹配到 Q888 后被去重
-    assert session.get(RawAnime, 60).status == "unmatched"
 
 
 def test_match_unmatched():

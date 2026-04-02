@@ -43,6 +43,7 @@ def export(
             m.match_status,
             m.match_method,
             m.confidence,
+            m.rank,
             m.matched_at
         FROM anime_matches m
         JOIN raw_anime r ON r.mal_id = m.mal_id
@@ -55,7 +56,7 @@ def export(
         query += " AND m.match_status = :status"
         params["status"] = status_filter
 
-    query += " ORDER BY r.mal_id"
+    query += " ORDER BY r.mal_id, m.rank"
 
     if limit:
         query += " LIMIT :limit"
@@ -83,7 +84,8 @@ def export(
                 "match_status": row[10],
                 "match_method": row[11],
                 "confidence": row[12],
-                "matched_at": row[13],
+                "rank": row[13],
+                "matched_at": row[14],
             }
             f.write(orjson.dumps(record))
             f.write(b"\n")
