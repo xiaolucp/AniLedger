@@ -29,11 +29,12 @@ def run(
     """运行 pipeline"""
     from pipeline.fetch import fetch
     from pipeline.validate import validate
+    from pipeline.match import match
 
     config = Config()
     session = _setup(config)
 
-    stages = [stage] if stage else ["fetch", "validate"]
+    stages = [stage] if stage else ["fetch", "validate", "match"]
     effective_limit = limit if limit > 0 else None
 
     try:
@@ -41,6 +42,8 @@ def run(
             fetch(session, config, limit=effective_limit)
         if "validate" in stages:
             validate(session, config)
+        if "match" in stages:
+            match(session, config)
     finally:
         session.close()
 
