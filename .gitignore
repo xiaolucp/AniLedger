@@ -6,5 +6,6 @@ dist/
 .env
 ledger.db
 data/raw/*.csv
+!data/raw/AnimeList.csv
 logs/*.log
 reports/*.json
