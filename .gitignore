@@ -9,3 +9,4 @@ data/raw/*.csv
 !data/raw/AnimeList.csv
 logs/*.log
 reports/*.json
+output/
