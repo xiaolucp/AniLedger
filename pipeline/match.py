@@ -1,5 +1,6 @@
 # Stage 3: Wikidata 精确(SPARQL 批量) + 模糊匹配，含去重
 import time
+import uuid
 import datetime
 from dataclasses import dataclass
 
@@ -144,6 +145,27 @@ def _fuzzy_match_one(
         return MatchResult(wd_id=None, confidence=0.0, method="none", status="unmatched")
 
 
+def _save_match_result(session: Session, mal_id: int, result: MatchResult, run_id: str):
+    """将匹配结果写入 anime_matches 表"""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    session.execute(
+        text(
+            "INSERT OR REPLACE INTO anime_matches "
+            "(mal_id, wd_id, match_status, match_method, confidence, matched_at, run_id) "
+            "VALUES (:mal_id, :wd_id, :match_status, :match_method, :confidence, :matched_at, :run_id)"
+        ),
+        {
+            "mal_id": mal_id,
+            "wd_id": result.wd_id,
+            "match_status": result.status,
+            "match_method": result.method,
+            "confidence": result.confidence,
+            "matched_at": now,
+            "run_id": run_id,
+        },
+    )
+
+
 def match(session: Session, config: Config, batch_size: int | None = None) -> dict:
     """
     对 status='validated' 的 raw_anime 做 Wikidata 匹配。
@@ -159,6 +181,7 @@ def match(session: Session, config: Config, batch_size: int | None = None) -> di
         batch_size = config.MATCH_BATCH_SIZE
 
     stats = {"matched": 0, "matched_fuzzy": 0, "review": 0, "unmatched": 0}
+    run_id = str(uuid.uuid4())
 
     # 收集所有 validated 的记录
     validated = (
@@ -172,46 +195,48 @@ def match(session: Session, config: Config, batch_size: int | None = None) -> di
 
     logger.info("Match: {} validated records to process", len(validated))
 
-    # ── 阶段 1: 批量 SPARQL 精确匹配 ──
-    mal_ids = [r.mal_id for r in validated]
-    try:
-        exact_map = batch_match_by_mal_id(mal_ids)
-    except Exception as e:
-        logger.error("SPARQL batch query failed: {}, falling back to individual matching", e)
-        exact_map = {}
-
-    # 去重集合：已被精确匹配占用的 wd_id
+    # ── 阶段 1: 分批 SPARQL 精确匹配，每批立即写入 DB ──
+    # 建立 mal_id → record 索引
+    record_map = {r.mal_id: r for r in validated}
+    mal_ids = list(record_map.keys())
     used_wd_ids: set[str] = set()
+    sparql_batch = 200
 
-    for record in validated:
-        if record.mal_id in exact_map:
-            hit = exact_map[record.mal_id]
+    for i in range(0, len(mal_ids), sparql_batch):
+        batch_ids = mal_ids[i:i + sparql_batch]
+        try:
+            exact_map = batch_match_by_mal_id(batch_ids)
+        except Exception as e:
+            logger.warning("SPARQL batch {}-{} failed: {}, skipping to fuzzy",
+                           i + 1, i + len(batch_ids), e)
+            continue
+
+        for mid in batch_ids:
+            if mid not in exact_map:
+                continue
+            hit = exact_map[mid]
             wd_id = hit["wd_id"]
 
-            # 去重检查：同一 wd_id 不能被两条记录占用
             if wd_id in used_wd_ids:
-                logger.warning(
-                    "Dedup: wd_id={} already used, skipping exact match for mal_id={}",
-                    wd_id, record.mal_id,
-                )
+                logger.warning("Dedup: wd_id={} already used, skipping mal_id={}", wd_id, mid)
                 continue
 
             used_wd_ids.add(wd_id)
+            record = record_map[mid]
             record.status = "matched"
+            exact_result = MatchResult(wd_id=wd_id, confidence=1.0,
+                                       method="exact_mal_id", status="matched")
+            _save_match_result(session, mid, exact_result, run_id)
+            _cache_entity(session, wd_id, hit.get("label_en", ""),
+                          hit.get("label_ja", ""), str(mid))
             session.commit()
 
-            # 写入缓存
-            _cache_entity(session, wd_id, hit.get("label_en", ""),
-                          hit.get("label_ja", ""), str(record.mal_id))
-
             stats["matched"] += 1
-            logger.info(
-                "Exact match: mal_id={} → {} ({})",
-                record.mal_id, wd_id, hit.get("label_en", ""),
-            )
+            logger.info("Exact match: mal_id={} → {} ({})",
+                        mid, wd_id, hit.get("label_en", ""))
 
-    session.commit()
-    logger.info("Phase 1 (exact) done: {} matched", stats["matched"])
+        logger.info("Phase 1 batch {}-{}: {} total exact matches so far",
+                     i + 1, min(i + sparql_batch, len(mal_ids)), stats["matched"])
 
     # ── 阶段 2: 模糊匹配（剩余 validated 的记录） ──
     remaining = (
@@ -231,13 +256,17 @@ def match(session: Session, config: Config, batch_size: int | None = None) -> di
                     "Dedup: wd_id={} already used, marking mal_id={} as unmatched",
                     result.wd_id, record.mal_id,
                 )
+                result = MatchResult(wd_id=None, confidence=0.0,
+                                     method="none", status="unmatched")
                 record.status = "unmatched"
+                _save_match_result(session, record.mal_id, result, run_id)
                 session.commit()
                 stats["unmatched"] += 1
                 continue
             used_wd_ids.add(result.wd_id)
 
         record.status = result.status
+        _save_match_result(session, record.mal_id, result, run_id)
         session.commit()
 
         stats[result.status] += 1

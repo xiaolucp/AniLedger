@@ -108,44 +108,41 @@ SPARQL_ENDPOINT = "https://query.wikidata.org/sparql"
 )
 def batch_match_by_mal_id(mal_ids: list[int]) -> dict[int, dict]:
     """
-    批量通过 SPARQL 查询 P4086 (MAL ID) 做精确匹配。
-    每次最多查 200 个 ID，避免 SPARQL 超时。
+    通过 SPARQL 查询 P4086 (MAL ID) 做精确匹配。
+    调用方负责分批（建议每批 ≤ 200），本函数只处理传入的 IDs。
     返回 {mal_id: {wd_id, label_en, label_ja}}
     """
+    if not mal_ids:
+        return {}
+    values = " ".join(f'"{mid}"' for mid in mal_ids)
+    query = f"""
+    SELECT ?item ?itemLabel ?malId ?itemLabelJa WHERE {{
+      VALUES ?malId {{ {values} }}
+      ?item wdt:P4086 ?malId .
+      SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en" }}
+      OPTIONAL {{
+        ?item rdfs:label ?itemLabelJa .
+        FILTER(LANG(?itemLabelJa) = "ja")
+      }}
+    }}
+    """
+    resp = _get_client().get(SPARQL_ENDPOINT, params={
+        "query": query,
+        "format": "json",
+    })
+    resp.raise_for_status()
     result: dict[int, dict] = {}
-    for i in range(0, len(mal_ids), 200):
-        batch = mal_ids[i:i + 200]
-        values = " ".join(f'"{mid}"' for mid in batch)
-        query = f"""
-        SELECT ?item ?itemLabel ?malId ?itemLabelJa WHERE {{
-          VALUES ?malId {{ {values} }}
-          ?item wdt:P4086 ?malId .
-          SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en" }}
-          OPTIONAL {{
-            ?item rdfs:label ?itemLabelJa .
-            FILTER(LANG(?itemLabelJa) = "ja")
-          }}
-        }}
-        """
-        resp = _get_client().get(SPARQL_ENDPOINT, params={
-            "query": query,
-            "format": "json",
-        })
-        resp.raise_for_status()
-        for row in resp.json()["results"]["bindings"]:
-            mid = int(row["malId"]["value"])
-            qid = row["item"]["value"].split("/")[-1]
-            label_en = row.get("itemLabel", {}).get("value", "")
-            label_ja = row.get("itemLabelJa", {}).get("value", "")
-            # 去重：一个 mal_id 只保留第一个匹配的 wd_id
-            if mid not in result:
-                result[mid] = {
-                    "wd_id": qid,
-                    "label_en": label_en,
-                    "label_ja": label_ja,
-                }
-        logger.info("SPARQL batch {}-{}: {} exact matches",
-                     i + 1, min(i + 200, len(mal_ids)), len(result))
+    for row in resp.json()["results"]["bindings"]:
+        mid = int(row["malId"]["value"])
+        qid = row["item"]["value"].split("/")[-1]
+        label_en = row.get("itemLabel", {}).get("value", "")
+        label_ja = row.get("itemLabelJa", {}).get("value", "")
+        if mid not in result:
+            result[mid] = {
+                "wd_id": qid,
+                "label_en": label_en,
+                "label_ja": label_ja,
+            }
     return result
 
 
