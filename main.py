@@ -75,7 +75,14 @@ def export(
 @app.command()
 def report():
     """查看处理报告"""
-    typer.echo("Generating report...")
+    from pipeline.report import report as do_report
+
+    config = Config()
+    session = _setup(config)
+    try:
+        do_report(session, config)
+    finally:
+        session.close()
 
 
 @app.command()
