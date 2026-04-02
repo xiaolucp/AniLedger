@@ -2,6 +2,7 @@
 import csv
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 
 from loguru import logger
@@ -53,8 +54,9 @@ def fetch(session: Session, config: Config, limit: int | None = None) -> int:
     - INSERT OR IGNORE 保证幂等
     - 返回本次新增的条目数
     """
+    run_id = str(uuid.uuid4())
     last_index = _get_last_row_index(session)
-    logger.info("Fetch: last row_index={}, resuming from row {}", last_index, last_index + 1)
+    logger.info("Fetch [run={}]: last row_index={}, resuming from row {}", run_id[:8], last_index, last_index + 1)
 
     now = datetime.now(timezone.utc).isoformat()
     inserted = 0
@@ -99,10 +101,10 @@ def fetch(session: Session, config: Config, limit: int | None = None) -> int:
                     "INSERT OR IGNORE INTO raw_anime "
                     "(mal_id, row_index, title, title_japanese, title_english, "
                     "score, episodes, aired_year, genres, studios, "
-                    "status, fetched_at, updated_at) "
+                    "status, fetch_run_id, fetched_at, updated_at) "
                     "VALUES (:mal_id, :row_index, :title, :title_japanese, :title_english, "
                     ":score, :episodes, :aired_year, :genres, :studios, "
-                    ":status, :fetched_at, :updated_at)"
+                    ":status, :fetch_run_id, :fetched_at, :updated_at)"
                 ),
                 {
                     "mal_id": record.mal_id,
@@ -116,6 +118,7 @@ def fetch(session: Session, config: Config, limit: int | None = None) -> int:
                     "genres": record.genres,
                     "studios": record.studios,
                     "status": record.status,
+                    "fetch_run_id": run_id,
                     "fetched_at": record.fetched_at,
                     "updated_at": record.updated_at,
                 },

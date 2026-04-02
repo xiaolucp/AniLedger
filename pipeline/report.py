@@ -12,22 +12,16 @@ from sqlalchemy.orm import Session
 from pipeline.config import Config
 
 
-def _match_stats_sql(where: str = "") -> str:
-    """生成 anime_matches 分组统计的 SQL"""
+def _build_match_block(session: Session, where: str = "") -> dict:
     clause = f"WHERE {where}" if where else ""
-    return f"SELECT match_status, COUNT(*) FROM anime_matches {clause} GROUP BY match_status"
-
-
-def _parse_match_map(session: Session, where: str = "") -> dict:
-    rows = session.execute(text(_match_stats_sql(where))).fetchall()
-    return {row[0]: row[1] for row in rows}
-
-
-def _build_match_block(match_map: dict) -> dict:
-    matched = match_map.get("matched", 0)
-    matched_fuzzy = match_map.get("matched_fuzzy", 0)
-    review = match_map.get("review", 0)
-    unmatched = match_map.get("unmatched", 0)
+    rows = session.execute(
+        text(f"SELECT match_status, COUNT(*) FROM anime_matches {clause} GROUP BY match_status")
+    ).fetchall()
+    m = {row[0]: row[1] for row in rows}
+    matched = m.get("matched", 0)
+    matched_fuzzy = m.get("matched_fuzzy", 0)
+    review = m.get("review", 0)
+    unmatched = m.get("unmatched", 0)
     total = matched + matched_fuzzy + review + unmatched
     rate = (matched + matched_fuzzy) / total * 100 if total else 0
     return {
@@ -43,8 +37,8 @@ def _build_match_block(match_map: dict) -> dict:
 def _query_stats(session: Session, run_id: str | None = None) -> dict:
     """从各表收集统计数据，支持按 run_id 区分本轮/累计"""
 
-    def scalar(sql):
-        return session.execute(text(sql)).scalar() or 0
+    def scalar(sql, params=None):
+        return session.execute(text(sql), params or {}).scalar() or 0
 
     total = scalar("SELECT COUNT(*) FROM raw_anime")
     rejected = scalar("SELECT COUNT(*) FROM rejected_anime")
@@ -53,15 +47,28 @@ def _query_stats(session: Session, run_id: str | None = None) -> dict:
     qc_passed = total - rejected - pending
 
     # 累计匹配统计
-    cumulative = _build_match_block(_parse_match_map(session))
+    cumulative = _build_match_block(session)
 
-    # 本轮匹配统计（按 run_id）
+    # 本轮各阶段增量
     current = None
     if run_id:
-        current = _build_match_block(
-            _parse_match_map(session, f"run_id = '{run_id}'")
-        )
-        current["run_id"] = run_id
+        current = {
+            "run_id": run_id,
+            "fetched": scalar(
+                "SELECT COUNT(*) FROM raw_anime WHERE fetch_run_id = :rid",
+                {"rid": run_id},
+            ),
+            "validated": scalar(
+                "SELECT COUNT(*) FROM raw_anime WHERE validate_run_id = :rid "
+                "AND status != 'rejected'",
+                {"rid": run_id},
+            ),
+            "rejected": scalar(
+                "SELECT COUNT(*) FROM rejected_anime WHERE validate_run_id = :rid",
+                {"rid": run_id},
+            ),
+            "match": _build_match_block(session, f"run_id = '{run_id}'"),
+        }
 
     return {
         "total": total,
@@ -89,7 +96,7 @@ def _add_match_rows(table: Table, block: dict, total_label: str = "已处理"):
 
 
 def get_latest_run_id(session: Session) -> str | None:
-    """获取最近一次 run_id"""
+    """获取最近一次 match 的 run_id"""
     row = session.execute(
         text("SELECT run_id FROM anime_matches ORDER BY matched_at DESC LIMIT 1")
     ).fetchone()
@@ -104,7 +111,7 @@ def report(
 ) -> dict:
     """
     生成处理报告：控制台 rich 表格 + 可选 JSON 文件。
-    run_id 为 None 时自动取最近一次。
+    run_id 为 None 时自动取最近一次 match 的 run_id。
     """
     if run_id is None:
         run_id = get_latest_run_id(session)
@@ -113,14 +120,25 @@ def report(
     console = Console()
 
     # ── 本轮报告 ──
-    if stats["current"] and stats["current"]["total_processed"] > 0:
-        cur = stats["current"]
-        t1 = Table(title=f"本轮 (run_id: {cur['run_id'][:8]}...)", show_header=False, min_width=50)
-        t1.add_column("Item", style="bold green", min_width=30)
-        t1.add_column("Value", justify="right", min_width=15)
-        _add_match_rows(t1, cur, total_label="本轮新增")
-        console.print(t1)
-        console.print()
+    cur = stats.get("current")
+    if cur:
+        has_data = cur["fetched"] + cur["validated"] + cur["rejected"] + cur["match"]["total_processed"]
+        if has_data:
+            t1 = Table(title=f"本轮 (run_id: {cur['run_id'][:8]}...)", show_header=False, min_width=50)
+            t1.add_column("Item", style="bold green", min_width=30)
+            t1.add_column("Value", justify="right", min_width=15)
+
+            if cur["fetched"]:
+                t1.add_row("新增获取", f"{cur['fetched']:,}")
+            if cur["validated"] or cur["rejected"]:
+                t1.add_row("验证通过", f"{cur['validated']:,}")
+                t1.add_row("验证拒绝", f"{cur['rejected']:,}")
+            if cur["match"]["total_processed"]:
+                t1.add_section()
+                _add_match_rows(t1, cur["match"], total_label="本轮匹配")
+
+            console.print(t1)
+            console.print()
 
     # ── 累计报告 ──
     t2 = Table(title="AniLedger 累计报告", show_header=False, min_width=50)

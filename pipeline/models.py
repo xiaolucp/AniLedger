@@ -21,6 +21,8 @@ class RawAnime(Base):
     studios = Column(Text)          # JSON array string
     status = Column(Text, default="pending")
     quality_flags = Column(Text)    # JSON: [{rule, severity, message}]
+    fetch_run_id = Column(Text)     # fetch 阶段的 run_id
+    validate_run_id = Column(Text)  # validate 阶段的 run_id
     fetched_at = Column(Text, nullable=False)
     updated_at = Column(Text, nullable=False)
 
@@ -31,6 +33,7 @@ class RejectedAnime(Base):
     mal_id = Column(Integer, primary_key=True)
     reject_reason = Column(Text, nullable=False)
     raw_data = Column(Text, nullable=False)
+    validate_run_id = Column(Text)  # validate 阶段的 run_id
     rejected_at = Column(Text, nullable=False)
 
 

@@ -30,6 +30,8 @@ def upgrade() -> None:
         sa.Column("studios", sa.Text),
         sa.Column("status", sa.Text, server_default="pending"),
         sa.Column("quality_flags", sa.Text),
+        sa.Column("fetch_run_id", sa.Text),
+        sa.Column("validate_run_id", sa.Text),
         sa.Column("fetched_at", sa.Text, nullable=False),
         sa.Column("updated_at", sa.Text, nullable=False),
     )
@@ -39,6 +41,7 @@ def upgrade() -> None:
         sa.Column("mal_id", sa.Integer, primary_key=True),
         sa.Column("reject_reason", sa.Text, nullable=False),
         sa.Column("raw_data", sa.Text, nullable=False),
+        sa.Column("validate_run_id", sa.Text),
         sa.Column("rejected_at", sa.Text, nullable=False),
     )
 

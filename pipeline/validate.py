@@ -1,5 +1,6 @@
 # Stage 2: 质量检查
 import datetime
+import uuid
 import orjson
 from loguru import logger
 from sqlalchemy import text
@@ -34,6 +35,8 @@ def validate(session: Session, config: Config, batch_size: int = 500) -> dict:
     - 返回统计 {validated, rejected, skipped}
     """
     stats = {"validated": 0, "rejected": 0, "skipped": 0}
+    run_id = str(uuid.uuid4())
+    logger.info("Validate [run={}]: starting", run_id[:8])
 
     while True:
         pending = (
@@ -75,17 +78,19 @@ def validate(session: Session, config: Config, batch_size: int = 500) -> dict:
                 session.execute(
                     text(
                         "INSERT OR IGNORE INTO rejected_anime "
-                        "(mal_id, reject_reason, raw_data, rejected_at) "
-                        "VALUES (:mal_id, :reject_reason, :raw_data, :rejected_at)"
+                        "(mal_id, reject_reason, raw_data, validate_run_id, rejected_at) "
+                        "VALUES (:mal_id, :reject_reason, :raw_data, :validate_run_id, :rejected_at)"
                     ),
                     {
                         "mal_id": record.mal_id,
                         "reject_reason": orjson.dumps(errors).decode(),
                         "raw_data": orjson.dumps(raw_data).decode(),
+                        "validate_run_id": run_id,
                         "rejected_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     },
                 )
                 record.status = "rejected"
+                record.validate_run_id = run_id
                 stats["rejected"] += 1
                 logger.debug("Rejected mal_id={}: {}", record.mal_id, [e["rule"] for e in errors])
             else:
@@ -93,6 +98,7 @@ def validate(session: Session, config: Config, batch_size: int = 500) -> dict:
                 if warnings:
                     record.quality_flags = orjson.dumps(warnings).decode()
                 record.status = "validated"
+                record.validate_run_id = run_id
                 stats["validated"] += 1
 
         session.commit()
