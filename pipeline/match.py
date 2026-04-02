@@ -121,7 +121,7 @@ def _fuzzy_match_one(
             best_fuzzy_entity = qid
 
         # 避免 API 限流
-        time.sleep(0.35)
+        time.sleep(2)
 
     # 根据分数判定
     high = config.FUZZY_HIGH_THRESHOLD
@@ -277,7 +277,7 @@ def match(session: Session, config: Config, batch_size: int | None = None) -> di
         )
 
         # 搜索间隔
-        time.sleep(0.5)
+        time.sleep(2)
 
     logger.info("Match complete: {}", stats)
     return stats
