@@ -10,6 +10,7 @@ class RawAnime(Base):
     __tablename__ = "raw_anime"
 
     mal_id = Column(Integer, primary_key=True)
+    row_index = Column(Integer, nullable=False, unique=True)  # CSV 行号，用于断点恢复游标
     title = Column(Text, nullable=False)
     title_japanese = Column(Text)
     title_english = Column(Text)

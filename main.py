@@ -1,15 +1,45 @@
+import sys
+
 import typer
+from loguru import logger
+
+from pipeline.config import Config
+from pipeline.db import get_engine, get_session
+from pipeline.models import Base
 
 app = typer.Typer(name="aniledger", help="动画元数据增量处理与跨源匹配 Pipeline")
 
 
+def _setup(config: Config):
+    """初始化日志和数据库"""
+    logger.remove()
+    logger.add(sys.stderr, level=config.LOG_LEVEL)
+    logger.add(config.LOG_FILE, level=config.LOG_LEVEL, rotation="10 MB")
+
+    engine = get_engine(config)
+    Base.metadata.create_all(engine)
+    return get_session(config)
+
+
 @app.command()
 def run(
-    limit: int = typer.Option(None, help="最大处理条数"),
-    stage: str = typer.Option(None, help="只运行指定阶段: fetch/validate/match/store"),
+    limit: int = typer.Option(0, help="最大处理条数，0 表示不限制"),
+    stage: str = typer.Option("", help="只运行指定阶段: fetch/validate/match/store"),
 ):
     """运行 pipeline"""
-    typer.echo(f"Running pipeline (limit={limit}, stage={stage})")
+    from pipeline.fetch import fetch
+
+    config = Config()
+    session = _setup(config)
+
+    stages = [stage] if stage else ["fetch"]  # 后续阶段实现后加入
+    effective_limit = limit if limit > 0 else None
+
+    try:
+        if "fetch" in stages:
+            fetch(session, config, limit=effective_limit)
+    finally:
+        session.close()
 
 
 @app.command()
@@ -28,7 +58,7 @@ def report():
 
 @app.command()
 def reset(
-    confirm: bool = typer.Option(False, help="确认重置"),
+    confirm: bool = typer.Option(False, "--confirm", help="确认重置"),
 ):
     """重置 checkpoint"""
     if not confirm:

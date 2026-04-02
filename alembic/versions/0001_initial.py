@@ -19,6 +19,7 @@ def upgrade() -> None:
     op.create_table(
         "raw_anime",
         sa.Column("mal_id", sa.Integer, primary_key=True),
+        sa.Column("row_index", sa.Integer, nullable=False, unique=True),
         sa.Column("title", sa.Text, nullable=False),
         sa.Column("title_japanese", sa.Text),
         sa.Column("title_english", sa.Text),
