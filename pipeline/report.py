@@ -1,6 +1,5 @@
 # 处理报告生成
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,38 +12,56 @@ from sqlalchemy.orm import Session
 from pipeline.config import Config
 
 
-def _query_stats(session: Session) -> dict:
-    """从各表收集统计数据"""
+def _match_stats_sql(where: str = "") -> str:
+    """生成 anime_matches 分组统计的 SQL"""
+    clause = f"WHERE {where}" if where else ""
+    return f"SELECT match_status, COUNT(*) FROM anime_matches {clause} GROUP BY match_status"
+
+
+def _parse_match_map(session: Session, where: str = "") -> dict:
+    rows = session.execute(text(_match_stats_sql(where))).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+def _build_match_block(match_map: dict) -> dict:
+    matched = match_map.get("matched", 0)
+    matched_fuzzy = match_map.get("matched_fuzzy", 0)
+    review = match_map.get("review", 0)
+    unmatched = match_map.get("unmatched", 0)
+    total = matched + matched_fuzzy + review + unmatched
+    rate = (matched + matched_fuzzy) / total * 100 if total else 0
+    return {
+        "matched_exact": matched,
+        "matched_fuzzy": matched_fuzzy,
+        "review": review,
+        "unmatched": unmatched,
+        "total_processed": total,
+        "match_rate": round(rate, 1),
+    }
+
+
+def _query_stats(session: Session, run_id: str | None = None) -> dict:
+    """从各表收集统计数据，支持按 run_id 区分本轮/累计"""
 
     def scalar(sql):
         return session.execute(text(sql)).scalar() or 0
 
     total = scalar("SELECT COUNT(*) FROM raw_anime")
     rejected = scalar("SELECT COUNT(*) FROM rejected_anime")
-
-    # raw_anime status 分布
-    status_rows = session.execute(
-        text("SELECT status, COUNT(*) FROM raw_anime GROUP BY status")
-    ).fetchall()
-    status_map = {row[0]: row[1] for row in status_rows}
-
-    # anime_matches 分布
-    match_rows = session.execute(
-        text("SELECT match_status, COUNT(*) FROM anime_matches GROUP BY match_status")
-    ).fetchall()
-    match_map = {row[0]: row[1] for row in match_rows}
-
-    validated = status_map.get("validated", 0)
-    pending = status_map.get("pending", 0)
-
-    matched = match_map.get("matched", 0)
-    matched_fuzzy = match_map.get("matched_fuzzy", 0)
-    review = match_map.get("review", 0)
-    unmatched = match_map.get("unmatched", 0)
-    total_matched = matched + matched_fuzzy + review + unmatched
-
+    pending = scalar("SELECT COUNT(*) FROM raw_anime WHERE status = 'pending'")
+    validated = scalar("SELECT COUNT(*) FROM raw_anime WHERE status = 'validated'")
     qc_passed = total - rejected - pending
-    match_rate = (matched + matched_fuzzy) / total_matched * 100 if total_matched else 0
+
+    # 累计匹配统计
+    cumulative = _build_match_block(_parse_match_map(session))
+
+    # 本轮匹配统计（按 run_id）
+    current = None
+    if run_id:
+        current = _build_match_block(
+            _parse_match_map(session, f"run_id = '{run_id}'")
+        )
+        current["run_id"] = run_id
 
     return {
         "total": total,
@@ -52,59 +69,80 @@ def _query_stats(session: Session) -> dict:
         "qc_passed": qc_passed,
         "rejected": rejected,
         "validated_remaining": validated,
-        "matched_exact": matched,
-        "matched_fuzzy": matched_fuzzy,
-        "review": review,
-        "unmatched": unmatched,
-        "total_matched": total_matched,
-        "match_rate": round(match_rate, 1),
         "wikidata_cache": scalar("SELECT COUNT(*) FROM wikidata_cache"),
+        "cumulative": cumulative,
+        "current": current,
     }
 
 
-def report(session: Session, config: Config, save_json: bool = True) -> dict:
+def _add_match_rows(table: Table, block: dict, total_label: str = "已处理"):
+    total = block["total_processed"]
+    table.add_row(total_label, f"{total:,}")
+    if total:
+        def pct(n):
+            return f"{n:,}  ({n / total * 100:.1f}%)"
+        table.add_row("  精确匹配 (confidence=1.0)", pct(block["matched_exact"]))
+        table.add_row("  模糊匹配 (≥0.85)", pct(block["matched_fuzzy"]))
+        table.add_row("  待审查 (0.70-0.84)", pct(block["review"]))
+        table.add_row("  未匹配", pct(block["unmatched"]))
+    table.add_row("  匹配成功率", f"{block['match_rate']}%")
+
+
+def get_latest_run_id(session: Session) -> str | None:
+    """获取最近一次 run_id"""
+    row = session.execute(
+        text("SELECT run_id FROM anime_matches ORDER BY matched_at DESC LIMIT 1")
+    ).fetchone()
+    return row[0] if row else None
+
+
+def report(
+    session: Session,
+    config: Config,
+    run_id: str | None = None,
+    save_json: bool = True,
+) -> dict:
     """
     生成处理报告：控制台 rich 表格 + 可选 JSON 文件。
+    run_id 为 None 时自动取最近一次。
     """
-    stats = _query_stats(session)
+    if run_id is None:
+        run_id = get_latest_run_id(session)
 
+    stats = _query_stats(session, run_id)
     console = Console()
 
-    table = Table(title="AniLedger Report", show_header=False, min_width=50)
-    table.add_column("Item", style="bold cyan", min_width=30)
-    table.add_column("Value", justify="right", min_width=15)
+    # ── 本轮报告 ──
+    if stats["current"] and stats["current"]["total_processed"] > 0:
+        cur = stats["current"]
+        t1 = Table(title=f"本轮 (run_id: {cur['run_id'][:8]}...)", show_header=False, min_width=50)
+        t1.add_column("Item", style="bold green", min_width=30)
+        t1.add_column("Value", justify="right", min_width=15)
+        _add_match_rows(t1, cur, total_label="本轮新增")
+        console.print(t1)
+        console.print()
 
-    # 总览
-    table.add_row("总条目", f"{stats['total']:,}")
-    table.add_row("待处理 (pending)", f"{stats['pending']:,}")
-    table.add_section()
+    # ── 累计报告 ──
+    t2 = Table(title="AniLedger 累计报告", show_header=False, min_width=50)
+    t2.add_column("Item", style="bold cyan", min_width=30)
+    t2.add_column("Value", justify="right", min_width=15)
 
-    # 质量检查
-    table.add_row("质量检查通过", f"{stats['qc_passed']:,}")
+    t2.add_row("总条目", f"{stats['total']:,}")
+    t2.add_row("待处理 (pending)", f"{stats['pending']:,}")
+    t2.add_section()
+
+    t2.add_row("质量检查通过", f"{stats['qc_passed']:,}")
     rejected_pct = stats['rejected'] / stats['total'] * 100 if stats['total'] else 0
-    table.add_row("质量检查未通过", f"{stats['rejected']:,}  ({rejected_pct:.1f}%)")
-    table.add_section()
+    t2.add_row("质量检查未通过", f"{stats['rejected']:,}  ({rejected_pct:.1f}%)")
+    t2.add_section()
 
-    # 匹配结果
-    table.add_row("已匹配 (总计)", f"{stats['total_matched']:,}")
+    _add_match_rows(t2, stats["cumulative"], total_label="累计已匹配")
+    t2.add_section()
 
-    if stats['total_matched']:
-        exact_pct = stats['matched_exact'] / stats['total_matched'] * 100
-        fuzzy_pct = stats['matched_fuzzy'] / stats['total_matched'] * 100
-        review_pct = stats['review'] / stats['total_matched'] * 100
-        unmatched_pct = stats['unmatched'] / stats['total_matched'] * 100
+    t2.add_row("待匹配 (validated)", f"{stats['validated_remaining']:,}")
+    t2.add_row("Wikidata 缓存实体", f"{stats['wikidata_cache']:,}")
 
-        table.add_row("  精确匹配 (confidence=1.0)", f"{stats['matched_exact']:,}  ({exact_pct:.1f}%)")
-        table.add_row("  模糊匹配 (≥0.85)", f"{stats['matched_fuzzy']:,}  ({fuzzy_pct:.1f}%)")
-        table.add_row("  待审查 (0.70-0.84)", f"{stats['review']:,}  ({review_pct:.1f}%)")
-        table.add_row("  未匹配", f"{stats['unmatched']:,}  ({unmatched_pct:.1f}%)")
-    table.add_section()
-
-    table.add_row("匹配成功率", f"{stats['match_rate']}%")
-    table.add_row("待匹配 (validated)", f"{stats['validated_remaining']:,}")
-    table.add_row("Wikidata 缓存实体", f"{stats['wikidata_cache']:,}")
-
-    console.print(table)
+    console.print(t2)
 
     # 保存 JSON
     if save_json:

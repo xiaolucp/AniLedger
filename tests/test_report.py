@@ -25,14 +25,13 @@ def _seed(session):
             score=8.0, episodes=12, aired_year=2020,
             status=status, fetched_at=now, updated_at=now,
         ))
-    # anime_matches
+    # anime_matches: 2 runs
     session.execute(text(
         "INSERT INTO anime_matches (mal_id, wd_id, match_status, match_method, confidence, matched_at, run_id) VALUES "
-        "(1, 'Q1', 'matched', 'exact_mal_id', 1.0, :now, 'r'), "
-        "(2, 'Q2', 'matched', 'exact_mal_id', 1.0, :now, 'r'), "
-        "(3, 'Q3', 'matched_fuzzy', 'fuzzy_title', 0.9, :now, 'r')"
+        "(1, 'Q1', 'matched', 'exact_mal_id', 1.0, :now, 'run-old'), "
+        "(2, 'Q2', 'matched', 'exact_mal_id', 1.0, :now, 'run-new'), "
+        "(3, 'Q3', 'matched_fuzzy', 'fuzzy_title', 0.9, :now, 'run-new')"
     ), {"now": now})
-    # rejected_anime
     session.execute(text(
         "INSERT INTO rejected_anime (mal_id, reject_reason, raw_data, rejected_at) "
         "VALUES (4, '[]', '{}', :now)"
@@ -40,7 +39,7 @@ def _seed(session):
     session.commit()
 
 
-def test_query_stats():
+def test_query_stats_cumulative():
     session = _make_session()
     _seed(session)
 
@@ -48,18 +47,36 @@ def test_query_stats():
 
     assert stats["total"] == 5
     assert stats["rejected"] == 1
-    assert stats["matched_exact"] == 2
-    assert stats["matched_fuzzy"] == 1
-    assert stats["validated_remaining"] == 1
-    assert stats["total_matched"] == 3
-    assert stats["match_rate"] == 100.0  # 2 matched + 1 fuzzy out of 3
+    assert stats["cumulative"]["matched_exact"] == 2
+    assert stats["cumulative"]["matched_fuzzy"] == 1
+    assert stats["cumulative"]["total_processed"] == 3
+    assert stats["cumulative"]["match_rate"] == 100.0
+
+
+def test_query_stats_by_run_id():
+    session = _make_session()
+    _seed(session)
+
+    stats = _query_stats(session, run_id="run-new")
+
+    # run-new only has mal_id=2 (matched) and mal_id=3 (matched_fuzzy)
+    cur = stats["current"]
+    assert cur["matched_exact"] == 1
+    assert cur["matched_fuzzy"] == 1
+    assert cur["total_processed"] == 2
+    assert cur["run_id"] == "run-new"
+
+    # cumulative still has all 3
+    assert stats["cumulative"]["total_processed"] == 3
 
 
 def test_report_returns_stats():
     session = _make_session()
     _seed(session)
 
-    stats = report(session, Config(), save_json=False)
+    stats = report(session, Config(), run_id="run-new", save_json=False)
 
     assert isinstance(stats, dict)
     assert stats["total"] == 5
+    assert stats["current"]["total_processed"] == 2
+    assert stats["cumulative"]["total_processed"] == 3
