@@ -51,9 +51,25 @@ def run(
 @app.command()
 def export(
     output: str = typer.Option("./output/results.jsonl", help="输出文件路径"),
+    status: str = typer.Option("", help="过滤 match_status: matched/matched_fuzzy/review/unmatched"),
+    min_confidence: float = typer.Option(0.0, help="最低置信度过滤"),
+    limit: int = typer.Option(0, help="最大导出条数，0 表示不限制"),
 ):
     """导出结果为 JSONL"""
-    typer.echo(f"Exporting to {output}")
+    from pipeline.export import export as do_export
+
+    config = Config()
+    session = _setup(config)
+    try:
+        do_export(
+            session, config,
+            output_path=output,
+            status_filter=status or None,
+            min_confidence=min_confidence,
+            limit=limit if limit > 0 else None,
+        )
+    finally:
+        session.close()
 
 
 @app.command()
