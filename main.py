@@ -4,7 +4,7 @@ import typer
 from loguru import logger
 
 from pipeline.config import Config
-from pipeline.db import get_engine, get_session
+from pipeline.db import get_engine, get_session, reset_engine
 from pipeline.models import Base
 
 app = typer.Typer(name="aniledger", help="动画元数据增量处理与跨源匹配 Pipeline")
@@ -24,26 +24,19 @@ def _setup(config: Config):
 @app.command()
 def run(
     limit: int = typer.Option(0, help="最大处理条数，0 表示不限制"),
-    stage: str = typer.Option("", help="只运行指定阶段: fetch/validate/match/store"),
+    stage: str = typer.Option("", help="只运行指定阶段: fetch/validate/match"),
 ):
     """运行 pipeline"""
-    from pipeline.fetch import fetch
-    from pipeline.validate import validate
-    from pipeline.match import match
+    from pipeline.runner import run_pipeline
 
     config = Config()
     session = _setup(config)
 
-    stages = [stage] if stage else ["fetch", "validate", "match"]
+    stages = [stage] if stage else None
     effective_limit = limit if limit > 0 else None
 
     try:
-        if "fetch" in stages:
-            fetch(session, config, limit=effective_limit)
-        if "validate" in stages:
-            validate(session, config)
-        if "match" in stages:
-            match(session, config)
+        run_pipeline(session, config, stages=stages, limit=effective_limit)
     finally:
         session.close()
 
@@ -89,11 +82,30 @@ def report():
 def reset(
     confirm: bool = typer.Option(False, "--confirm", help="确认重置"),
 ):
-    """重置 checkpoint"""
+    """重置所有 checkpoint，清空处理状态从头开始"""
+    from sqlalchemy import text
+
     if not confirm:
-        typer.echo("请添加 --confirm 确认重置")
+        typer.echo("请添加 --confirm 确认重置（将清空所有匹配结果和处理状态）")
         raise typer.Exit(1)
-    typer.echo("Resetting checkpoint...")
+
+    config = Config()
+    session = _setup(config)
+    try:
+        session.execute(text("DELETE FROM anime_matches"))
+        session.execute(text("DELETE FROM rejected_anime"))
+        session.execute(text("DELETE FROM wikidata_cache"))
+        session.execute(text(
+            "UPDATE raw_anime SET status = 'pending', "
+            "quality_flags = NULL, validate_run_id = NULL"
+        ))
+        session.commit()
+
+        total = session.execute(text("SELECT COUNT(*) FROM raw_anime")).scalar()
+        typer.echo(f"Reset complete: {total} records set to pending")
+        logger.info("Reset: {} records set to pending", total)
+    finally:
+        session.close()
 
 
 if __name__ == "__main__":
